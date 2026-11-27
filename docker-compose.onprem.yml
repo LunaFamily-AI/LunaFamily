@@ -1,0 +1,599 @@
+# ============================================================================
+# LunaFamily — On-Premises Deployment (Single-Tenant)
+# ============================================================================
+# Diese Datei ist die EINZIGE Quelle für On-Premise. Sie wird normalerweise
+# nicht von Hand bedient, sondern vom Installer (install.sh) verwendet:
+#
+#   curl -fsSL https://get.<Basis-Domain> | bash -s -- --code XXXX-XXXX-XXXX
+#
+# Manueller Betrieb (nach erfolgter Aktivierung durch install.sh):
+#   Start:  docker compose -f docker-compose.onprem.yml up -d
+#   Update: docker compose -f docker-compose.onprem.yml pull && \
+#           docker compose -f docker-compose.onprem.yml up -d
+#   HTTPS:  docker compose -f docker-compose.onprem.yml --profile with-tls up -d
+#
+# Erwartete Dateien (vom Installer erzeugt):
+#   secrets/db_password.txt, secrets/db_app_password.txt,
+#   secrets/jwt_secret.txt, secrets/jwt_refresh_secret.txt,
+#   secrets/jwt_2fa_secret.txt, secrets/redis_password.txt
+#   secrets/smtp_pass.txt, data/license.lic, backend.env, .env (REGISTRY etc.)
+# ============================================================================
+
+# Log-Grenze für jeden Dienst:
+# Docker schreibt json-file-Logs sonst unbegrenzt, bis die Platte voll ist.
+# Geprüft von ops/pruefe-compose-logs.py im Pre-Push-Gate.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+  # Laufzeitrolle für die Anwendung, getrennt vom Cluster-Superuser oben.
+  # Nur lunafamily-backend
+  # und lunafamily-migrate (das die Rolle einrichtet) bekommen dieses Secret —
+  # nicht lunafamily-db, dessen POSTGRES_PASSWORD_FILE weiterhin db_password ist.
+  db_app_password:
+    file: ./secrets/db_app_password.txt
+  jwt_secret:
+    file: ./secrets/jwt_secret.txt
+  jwt_refresh_secret:
+    file: ./secrets/jwt_refresh_secret.txt
+  jwt_2fa_secret:
+    file: ./secrets/jwt_2fa_secret.txt
+  smtp_pass:
+    file: ./secrets/smtp_pass.txt
+  # Redis-Passwort (fix-background-execution 6.1): Redis (--requirepass) und
+  # Backend (loader.onprem.js → REDIS_PASSWORD) lesen dieselbe Datei.
+  redis_password:
+    file: ./secrets/redis_password.txt
+
+networks:
+  # Internes Netz: DB + Redis sind NICHT vom Internet erreichbar
+  internal:
+    internal: true
+    driver: bridge
+  # Externes Netz: Backend (Heartbeat) + Frontend/Caddy (HTTP-Traffic)
+  external:
+    driver: bridge
+  # Nur für den Virenscanner: freshclam holt die Signaturen aus dem Internet
+  # (database.clamav.net). Ein eigenes Netz, damit ClamAV nicht im "external"-
+  # Netz neben Frontend/Caddy hängt; erreichbar ist es dort von niemandem.
+  clamav_update:
+    driver: bridge
+
+volumes:
+  db_data:
+    driver: local
+  caddy_data:
+    driver: local
+  caddy_config:
+    driver: local
+  evolution_data:
+    driver: local
+  # Virensignaturen (freshclam). Bleiben über Neustarts und Updates erhalten.
+  clamav_data:
+    driver: local
+
+services:
+
+  # ─── PostgreSQL ─────────────────────────────────────────────────────────────
+  lunafamily-db:
+    logging: *logging
+    # Postgres 17: native Installationen laufen auf 17,
+    # ein Dump von 17 lässt sich nicht in 16 einspielen. Ein Datenbestand aus
+    # 16 startet hiermit NICHT — update-onprem.sh erkennt das vor dem Neustart
+    # und hebt ihn mit onprem/postgres-upgrade.sh an.
+    image: postgres:17.12-alpine@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+    container_name: lunafamily-db
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "effective_cache_size=384MB"
+      - "-c"
+      - "max_connections=50"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lunafamily_user}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_DB: ${POSTGRES_DB:-lunafamily}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    secrets:
+      - db_password
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_READ_SEARCH
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lunafamily_user} -d ${POSTGRES_DB:-lunafamily}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Redis ──────────────────────────────────────────────────────────────────
+  lunafamily-redis:
+    logging: *logging
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    container_name: lunafamily-redis
+    restart: unless-stopped
+    # Mit Passwort (fix-background-execution 6.1): Ohne --requirepass konnte jeder
+    # Prozess im internen Netz Jobs einreihen und Job-Daten (Klarnamen,
+    # Mailadressen, Dateipfade) mitlesen. Das Passwort steht im Secret; die Shell
+    # liest es beim Start ($$ = Compose-Escape für ein $ in der Container-Shell).
+    command:
+      - sh
+      - -c
+      - exec redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass "$$(cat /run/secrets/redis_password)"
+    # Gleich als redis starten: Das Entrypoint des aktuellen redis:7-alpine
+    # wechselt sonst als root per setpriv den Benutzer — mit cap_drop ALL
+    # scheitert das (setresuid: Operation not permitted), Redis startet
+    # endlos neu und das Backend nie. Gefunden 2026-09-29 (Test-Instanz).
+    user: redis
+    # Die Secret-Datei gehört UID 65532 (Backend), Modus 640 — Redis (UID redis)
+    # liest sie über die Gruppe 65532. Siehe Rechte-Block in install.sh.
+    group_add:
+      - "65532"
+    secrets:
+      - redis_password
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      # REDISCLI_AUTH statt -a: keine Warnung, kein Passwort in der Prozessliste.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # ─── PDF aus Vorlagen (Gotenberg) ────────────────────────────────────────────
+  # Nur im internen Netz: kein Internetzugang, keine Portfreigabe (12.17).
+  lunafamily-gotenberg:
+    logging: *logging
+    image: gotenberg/gotenberg:8.37.0@sha256:f29984bd1e226bf1b93ba90af06000afa8b315853e99d27b9aaa41b93f15c769
+    container_name: lunafamily-gotenberg
+    restart: unless-stopped
+    command:
+      - gotenberg
+      # Keine entfernten Adressen: kein SSRF über Vorlagen/Logos, kein Abruf
+      # bei Dritten. Bilder müssen eingebettet sein (data:).
+      - "--chromium-deny-list=^file:(?!//\\/tmp/).*"
+      - "--chromium-deny-list=^(https?|ftp|wss?)://.*"
+      - --chromium-deny-private-ips
+      - --chromium-deny-public-ips
+      # Vorlagen brauchen kein JavaScript.
+      - --chromium-disable-javascript
+      # Nur HTML → PDF wird gebraucht.
+      - --api-disable-download-from
+      - --libreoffice-disable-routes
+      - --pdfengines-disable-routes
+      - --webhook-disable
+      - --prometheus-disable-collect
+      - --api-timeout=60s
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ─── Texterkennung (OCR) ─────────────────────────────────────────────────────
+  # PaddleOCR mit mitgeliefertem Modell, dazu poppler zum Rastern gescannter
+  # PDFs (das Backend ist distroless und hat kein pdftoppm). Nur im internen
+  # Netz: Das Modell liegt im Image, der Dienst braucht kein Internet und hat
+  # keine eigene Anmeldung — er darf von außen nicht erreichbar sein.
+  lunafamily-ocr:
+    logging: *logging
+    image: ${REGISTRY:-ghcr.io/lunafamily-ai}/lunafamily-ocr${LUNAFAMILY_OCR_REF:-:onprem}
+    container_name: lunafamily-ocr
+    restart: unless-stopped
+    networks:
+      - internal
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Noch nicht read_only: Ob PaddleOCR beim Laden in sein Home schreibt, ist
+    # erst auf einem Rechner mit AVX prüfbar (.44 hat keins, SIGILL). Die
+    # PDF-Rasterung läuft read_only (2026-11-19 geprüft).
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    environment:
+      # paddle (CPU mit AVX) oder tesseract; install.sh setzt den Wert nach
+      # der CPU. auto entscheidet im Container genauso.
+      OCR_ENGINE: ${OCR_ENGINE:-auto}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # Das Modell wird beim Start in den Speicher geladen.
+      start_period: 120s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  # ─── Virenscanner (ClamAV) ───────────────────────────────────────────────────
+  # Jede hochgeladene Datei (Dokumente, Belege, Logos, Profilbilder) wird vor
+  # der Ablage geprüft. Ohne erreichbaren Scanner lehnt das Backend Uploads mit
+  # 503 SCANNER_UNAVAILABLE ab — es nimmt nichts ungeprüft an.
+  #
+  # - Arbeitsspeicher: clamd hält die Signaturen im RAM (~1,2–1,6 GB). Grenze
+  #   2,5 GB, reserviert 1,5 GB. ConcurrentDatabaseReload=no: beim Signatur-
+  #   Update wird nicht eine zweite Kopie geladen (sonst kurzzeitig ~3 GB);
+  #   Scans warten dafür einige Sekunden, das Backend wiederholt sie.
+  # - Erster Start: Das Abbild bringt Signaturen mit; freshclam lädt danach
+  #   die aktuellen nach, und clamd braucht zum Laden 1–3 Minuten. Bis dahin
+  #   antworten Uploads mit 503 — deshalb start_period 10m.
+  # - Netze: "internal" für das Backend (Port 3310, keine Host-Freigabe),
+  #   "clamav_update" nur für ausgehende Signatur-Updates.
+  # - Härtung: kein read_only — das Start-Skript des Abbilds schreibt die
+  #   CLAMD_CONF_*-Werte nach /etc/clamav und richtet /run/clamav ein. Es
+  #   startet als root und gibt die Rechte an den Benutzer clamav ab (clamd
+  #   "User clamav", freshclam --user) — dafür CHOWN/SETUID/SETGID, und
+  #   DAC_OVERRIDE, weil root die Logdateien von clamav (0640) öffnet.
+  # - Fassung wie lunafamily-clamav in docker-compose.yml (gleicher Digest).
+  lunafamily-clamav:
+    logging: *logging
+    image: clamav/clamav:1.5.2@sha256:75a25a1e95126be458d5fd5dc75b12ffd4e3553ba4d4f01864b53f3153295a96
+    container_name: lunafamily-clamav
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "false"
+      CLAMAV_NO_CLAMD: "false"
+      CLAMAV_NO_MILTERD: "true"
+      # Zweimal pro Stunde nach neuen Signaturen sehen
+      FRESHCLAM_CHECKS: "2"
+      CLAMD_CONF_ConcurrentDatabaseReload: "no"
+      # Uploads bis 50 MB (FILE_UPLOAD_MAX_SIZE_BYTES) — Vorgabe von clamd
+      # wäre 25M, größere Dateien schlügen dann als Scanfehler fehl.
+      CLAMD_CONF_StreamMaxLength: "100M"
+    volumes:
+      - clamav_data:/var/lib/clamav
+    networks:
+      - internal
+      - clamav_update
+    mem_limit: 2560m
+    mem_reservation: 1536m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+    healthcheck:
+      # clamdcheck.sh liegt im Abbild: PING an clamd auf Port 3310
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10m
+
+  # ─── Datenbank-Migration (kurzlebiger Init-Container) ───────────────────────
+  # Schlankes Alpine-Image, das NUR das Prisma-Schema enthält (kein App-Code) und
+  # `prisma db push` gegen die Single-Tenant-DB ausführt, danach beendet es sich.
+  # Das Backend startet erst, wenn dieser Container erfolgreich durchgelaufen ist.
+  lunafamily-migrate:
+    logging: *logging
+    image: ${REGISTRY:-ghcr.io/lunafamily-ai}/lunafamily-migrate${LUNAFAMILY_MIGRATE_REF:-:onprem}
+    container_name: lunafamily-migrate
+    restart: "no"
+    environment:
+      DATABASE_HOST: lunafamily-db
+      DATABASE_PORT: "5432"
+      DATABASE_USER: ${POSTGRES_USER:-lunafamily_user}
+      DATABASE_NAME: ${POSTGRES_DB:-lunafamily}
+      # Legt die Laufzeitrolle nach `prisma migrate deploy` an/aktualisiert sie
+      # — braucht dafür den Superuser oben (DATABASE_USER), nicht die Rolle,
+      # die hier eingerichtet wird.
+      DATABASE_APP_USER: ${DATABASE_APP_USER:-lunafamily_app}
+    # Werks-Reset (Familie löschen, abo-ein-kanal 12.1/12.2): migrate liest die
+    # Anforderung des Backends aus dem Datenverzeichnis — nur lesend; ob ein
+    # Reset erledigt ist, hält es in der Datenbank fest.
+    volumes:
+      - ./data:/data:ro
+    secrets:
+      - db_password
+      - db_app_password
+    networks:
+      - internal
+    depends_on:
+      lunafamily-db:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # ─── Evolution API (WhatsApp via Baileys, selbstgehostet) ───────────────────
+  # Optional: nur genutzt, wenn das WhatsApp-Modul lizenziert ist (siehe
+  # backend.env: EVOLUTION_API_URL/EVOLUTION_API_KEY/WHATSAPP_WEBHOOK_SECRET).
+  # Ohne Lizenz bleibt der Container ungenutzt (WhatsAppEditionGuard/ModuleGuard
+  # sperren die Backend-Endpunkte davor) - kein Zwang zum sofortigen Start.
+  # Braucht ausgehenden Internetzugang (WhatsApp-Server) -> NICHT im "internal"-
+  # Netz; kein Host-Port-Mapping -> nur vom Backend über das "external"-Netz
+  # erreichbar (analog zur Netzwerk-Isolation der übrigen internen Services).
+  lunafamily-evolution-api:
+    logging: *logging
+    # Nur mit Profil „whatsapp“ (WhatsApp ist optional): Das frühere Standard-
+    # Image atendai/evolution-api gibt es nicht mehr (Docker Hub 404) — ohne
+    # Profil ließ es `docker compose pull` und damit jede Neuinstallation
+    # scheitern (2026-11-21). Neues Repo evoapicloud, Version + Digest fest.
+    profiles: [whatsapp]
+    image: ${EVOLUTION_API_IMAGE:-evoapicloud/evolution-api:v2.3.7@sha256:1bd8afc4a6cf48822e6cf02469aeae7bd35a12a6b616eacd1291926307f4d339}
+    container_name: lunafamily-evolution-api
+    restart: unless-stopped
+    environment:
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?EVOLUTION_API_KEY muss gesetzt sein}
+      SERVER_URL: ${EVOLUTION_API_URL:-http://lunafamily-evolution-api:8080}
+    volumes:
+      # Session-/Instanz-Zustand persistent halten (Pfad je nach Evolution-API-
+      # Version prüfen - hier bewusst dateibasiert, da On-Premise-Installationen
+      # faktisch eine einzelne Instanz betreiben).
+      - evolution_data:/evolution/instances
+    networks:
+      - external
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8080/"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
+  # ─── Backend (bytenode + distroless) ────────────────────────────────────────
+  lunafamily-backend:
+    logging: *logging
+    image: ${REGISTRY:-ghcr.io/lunafamily-ai}/lunafamily-backend${LUNAFAMILY_BACKEND_REF:-:onprem}
+    container_name: lunafamily-backend
+    # Fester Hostname + machine-id des Hosts: Der Lizenz-Fingerabdruck bleibt
+    # über Updates (Neuanlegen des Containers) gleich.
+    hostname: lunafamily
+    restart: unless-stopped
+    env_file:
+      - ./backend.env
+    environment:
+      NODE_ENV: production
+      DEPLOYMENT_MODE: single-tenant
+      # Leer und mit Vorrang vor backend.env: Über NODE_OPTIONS ließe sich
+      # sonst per --require eine Datei aus dem beschreibbaren data/ vor dem
+      # Start laden und z. B. die Lizenz-Prüfschlüssel austauschen. Der Lader
+      # (loader.onprem.js) bricht zusätzlich ab, falls doch etwas ankommt.
+      # Gegen root auf dem eigenen Host schützt das nicht.
+      NODE_OPTIONS: ""
+      # fix-authorization-guards 8.3: Start abbrechen statt nur protokollieren,
+      # wenn eine Route ohne Modul- oder Rechte-Angabe registriert wird. Solche
+      # Routen antworten dauerhaft mit 403, ohne Fehlermeldung. Bekannte
+      # Ausnahmen sind im Backend namentlich hinterlegt.
+      ROUTE_INVENTORY_MODE: fail
+      # Migrationen erledigt der Migrate-Init-Container → Backend-eigenen Check aus
+      # (das Prisma-Schema ist im Backend-Image bewusst NICHT enthalten).
+      SKIP_MIGRATION_CHECK: "true"
+      LICENSE_SERVER_URL: ${LICENSE_SERVER_URL:-https://lizenz.lunafamily.eu/api}
+      DATABASE_HOST: lunafamily-db
+      DATABASE_PORT: "5432"
+      # Laufzeitrolle statt Cluster-Superuser — lunafamily-migrate legt sie beim
+      # Start an/aktualisiert sie. Der Superuser bleibt
+      # ausschliesslich lunafamily-migrate und dem Postgres-Container vorbehalten.
+      DATABASE_USER: ${DATABASE_APP_USER:-lunafamily_app}
+      DATABASE_NAME: ${POSTGRES_DB:-lunafamily}
+      # DATABASE_PASSWORD kommt aus Docker Secret via loader.js
+      REDIS_HOST: lunafamily-redis
+      REDIS_PORT: "6379"
+      UPLOAD_TEMP_DIR: /tmp/uploads
+      # Dauerhafter Ablageort aller Dateien (Dokumente, Belege, Anhänge) —
+      # das eingehängte ./uploads. Bis 2026-10-21 fehlte der Wert, und das
+      # Backend legte alles unter /tmp/lunafamily-uploads ab: im tmpfs
+      # (256 MB), nach jedem Neustart leer.
+      STORAGE_LOCAL_PATH: /app/backend/uploads
+      # Zwischenspeicher der Rechnungs-PDFs: Vorgabe ./storage/invoices liegt
+      # im schreibgeschützten Abbild (2026-10-24, Fehler bei jedem Start).
+      INVOICE_PDF_STORAGE_PATH: /app/backend/uploads/invoices
+      # Anzahl der Proxys vor dem Backend. Mit Caddy (Vorgabe, TLS) sind es
+      # zwei: Caddy → nginx im Frontend → Backend. Mit --plain-http einer.
+      # Steht der Wert zu niedrig, sieht das Backend jede Anfrage mit der IP
+      # von Caddy: Die Login-Sperre nach fünf Fehlversuchen sperrt dann die
+      # ganze Familie, jede Begrenzung je IP wird eine gemeinsame. Zu hoch
+      # macht die Client-IP über X-Forwarded-For fälschbar — deshalb Vorgabe 1,
+      # und install.sh bzw. update-onprem.sh setzen den passenden Wert in .env.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+      # PDF aus Vorlagen (12.17)
+      GOTENBERG_URL: http://lunafamily-gotenberg:3000
+      # Virenscanner (lunafamily-clamav). Steht hier und nicht nur in
+      # backend.env, damit auch ältere Installationen mit CLAMAV_ENABLED=false
+      # in ihrer backend.env nach dem Update scannen (environment hat Vorrang
+      # vor env_file).
+      CLAMAV_ENABLED: "true"
+      CLAMAV_HOST: lunafamily-clamav
+      CLAMAV_PORT: "3310"
+      # Sicherungen liegen auf dem Server (./backups), nicht im Container —
+      # bis 2026-09-29 war hier nichts eingebunden, jede Sicherung wäre mit
+      # dem nächsten Update verschwunden.
+      BACKUP_STORAGE_PATH: /var/backups/lunafamily
+      # Texterkennung und PDF-Rasterung (lunafamily-ocr, internes Netz).
+      OCR_SERVICE_URL: http://lunafamily-ocr:8000
+    secrets:
+      - db_app_password
+      - jwt_secret
+      - jwt_refresh_secret
+      - jwt_2fa_secret
+      - smtp_pass
+      - redis_password
+    volumes:
+      # Ganzes Verzeichnis: neben license.lic und .clock-state.json schreibt das
+      # Backend dort Lizenzstand, Heartbeat und den Cloud-Wechsel (read_only-
+      # Dateisystem, sonst EROFS). Eigentümer uid 65532 (distroless nonroot).
+      - ./data:/app/backend/data:rw
+      - ./uploads:/app/backend/uploads:rw
+      - ./logs:/app/backend/logs:rw
+      - ./backups:/var/backups/lunafamily:rw
+      # Teil des Lizenz-Fingerabdrucks (nur lesen, s. hostname oben)
+      - /etc/machine-id:/etc/machine-id:ro
+    networks:
+      - internal
+      - external
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    ports:
+      - "127.0.0.1:4033:4033"
+      # Scanner-Eingang (WebDAV, http) für Netzwerkscanner im Heimnetz.
+      # Vorgabe nur lokal; freigeben mit SCANNER_BIND=<LAN-Adresse des Servers>
+      # in .env. Der Server selbst nimmt nur Verbindungen
+      # aus privaten Netzen an (scanner-network-policy) und verlangt das
+      # Scanner-Token.
+      - "${SCANNER_BIND:-127.0.0.1}:${SCANNER_PORT:-4034}:4034"
+    depends_on:
+      lunafamily-db:
+        condition: service_healthy
+      lunafamily-redis:
+        condition: service_healthy
+      lunafamily-migrate:
+        condition: service_completed_successfully
+      lunafamily-gotenberg:
+        condition: service_started
+    # Bewusst KEIN depends_on auf lunafamily-clamav: clamd braucht beim ersten
+    # Start mehrere Minuten, und das Backend soll in der Zeit schon laufen
+    # (Anmeldung, Kalender usw.). Es verbindet sich erst beim ersten Upload und
+    # antwortet bis dahin mit 503 statt ungeprüft anzunehmen. `up -d` startet
+    # den Scanner trotzdem mit; die CI-Proben (onprem/ci) starten nur die
+    # Dienste, die das Backend zum Hochfahren braucht.
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "const http=require('http');http.get('http://127.0.0.1:4033/api/health',r=>{process.exit(r.statusCode===200?0:1)}).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # ─── Frontend (gehärtetes nginx + API-Proxy) ─────────────────────────────────
+  lunafamily-frontend:
+    logging: *logging
+    image: ${REGISTRY:-ghcr.io/lunafamily-ai}/lunafamily-frontend${LUNAFAMILY_FRONTEND_REF:-:onprem}
+    container_name: lunafamily-frontend
+    restart: unless-stopped
+    # Nur im externen Netz (fix-background-execution 6.6): Das Frontend ist die
+    # nach aussen exponierte Komponente und braucht nur das Backend
+    # (nginx proxy_pass auf lunafamily-backend, das in beiden Netzen hängt).
+    # Redis, Datenbank und Gotenberg liegen im internen Netz und sind von hier
+    # aus nicht mehr erreichbar.
+    networks:
+      - external
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    # Eigentümer appuser (UID/GID 1001 aus frontend/Dockerfile.onprem) — ein
+    # tmpfs gehört sonst root, nginx durfte client_temp nicht anlegen und
+    # startete nie (gefunden 2026-09-29, Test-Installation).
+    tmpfs:
+      - /var/cache/nginx:size=64m,uid=1001,gid=1001
+      - /var/run:size=8m,uid=1001,gid=1001
+      - /tmp:size=32m,uid=1001,gid=1001
+    # Der Installer setzt FRONTEND_BIND und FRONTEND_HTTP_PORT in jedem Fall:
+    # mit TLS (Vorgabe, mit oder ohne eigene Domain) auf 127.0.0.1:8080, damit
+    # nur Caddy von aussen erreichbar ist; nur mit --plain-http auf 0.0.0.0:80.
+    #
+    # Die Vorgabe hier greift also ausschliesslich bei einem von Hand
+    # gestarteten Stack ohne .env — und die ist bewusst 127.0.0.1.
+    # Vorher stand hier
+    # 0.0.0.0, ein `docker compose up` ohne Installer stellte die Anwendung
+    # damit unverschluesselt ins Netz.
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_HTTP_PORT:-80}:80"
+    depends_on:
+      - lunafamily-backend
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+  # ─── Caddy (optional: automatisches HTTPS via Let's Encrypt) ─────────────────
+  # Aktiv nur mit Profil "with-tls" (Installer-Flag --domain). Proxyt 80/443 →
+  # Frontend. Domain + ACME-E-Mail kommen aus .env (LF_DOMAIN / LF_ACME_EMAIL).
+  lunafamily-caddy:
+    logging: *logging
+    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    container_name: lunafamily-caddy
+    restart: unless-stopped
+    profiles:
+      - with-tls
+    environment:
+      LF_DOMAIN: ${LF_DOMAIN:-}
+      LF_ACME_EMAIL: ${LF_ACME_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - external
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - lunafamily-frontend
+    security_opt:
+      - no-new-privileges:true
+
+  # ─── Automatische Updates: NICHT über Watchtower ────────────────────────────
+  # Hier stand `containrrr/watchtower`, das nächtlich um 03:00 Uhr das Tag
+  # `:onprem` zog und die Container damit neu startete.
+  #
+  # Ein Tag ist ein Zeiger, kein Inhalt. Wer `:onprem` in der Registry
+  # überschreiben kann, hatte damit binnen 24 Stunden Code auf JEDER
+  # On-Premise-Installation ausgeführt — ohne Zutun des Kunden, ohne Signatur,
+  # ohne Spur. Watchtower prüft keine Signaturen; es kann das auch nicht.
+  #
+  # Die Signaturprüfung im Git-Pfad
+  # half dagegen nichts: Der On-Premise-Kunde aktualisiert über Container.
+  #
+  # Ersatz: `onprem/update-onprem.sh`, per systemd-Timer oder cron. Das Skript
+  # löst den Digest auf, prüft ihn keyless (`cosign verify
+  # --certificate-identity-regexp …`) und startet erst danach neu — auf dem Digest,
+  # nicht auf dem Tag. Schlägt die Prüfung fehl, bleibt die Installation, wie
+  # sie ist.
+  #
+  # Die `image:`-Zeilen oben nehmen deshalb den Verweis aus LUNAFAMILY_*_REF
+  # (`@sha256:…`), wenn gesetzt, und fallen sonst auf `:onprem` zurück — für die
+  # Erstinstallation, bei der es noch keinen geprüften Digest gibt.
+  #
+  # EINE Variable, die den ganzen Verweis trägt, nicht zwei Ersetzungen: Die
+  # naheliegende Fassung `${D:+@${D}}${D:-:onprem}` hängt bei gesetztem D BEIDE
+  # Teile an und erzeugt `@sha256:abc…sha256:abc…`. Am 2026-09-12 mit
+  # `docker compose config` gemessen, bevor es jemand in Betrieb sah.

@@ -1,0 +1,28 @@
+# ============================================================================
+# LunaFamily On-Premise — Caddy Reverse Proxy (automatisches HTTPS)
+# ============================================================================
+# Wird vom Installer geladen, wenn --domain gesetzt ist. Caddy holt automatisch
+# ein Let's-Encrypt-Zertifikat für LF_DOMAIN und proxyt nach innen zum Frontend.
+# LF_DOMAIN / LF_ACME_EMAIL kommen aus der .env (vom Installer gesetzt).
+#
+# Ohne --domain schreibt der Installer eine eigene, kürzere Konfiguration mit
+# `tls internal` (siehe install.sh, TLS_MODE=internal) — dort ohne HSTS, weil
+# der Zugang über eine IP-Adresse läuft und HSTS für IP-Adressen nicht gilt.
+# ============================================================================
+
+{$LF_DOMAIN} {
+	encode gzip
+
+	# HSTS: Nach dem ersten
+	# Besuch spricht der Browser diese Domain nur noch über HTTPS an — auch
+	# wenn jemand einen http://-Link unterschiebt. Nur hier und nicht in der
+	# Variante ohne Domain: eine auf einen Hostnamen gesetzte HSTS-Regel würde
+	# den Browser dauerhaft an das selbst ausgestellte Zertifikat binden.
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+
+	# Bundle-Analyse nie ausliefern (stats.html listet die Quellpfade des Web-Baus).
+	@bundle_analyse path /stats.html
+	respond @bundle_analyse 404
+
+	reverse_proxy lunafamily-frontend:80
+}

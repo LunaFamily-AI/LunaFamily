@@ -1,0 +1,79 @@
+# Signiert die On-Prem-Images keyless (Sigstore/OIDC) per Digest sowie die
+# Compose-Datei. Kein Schlüsselpaar, kein Geheimnis außer dem automatischen
+# GITHUB_TOKEN. Die Signaturen stehen im öffentlichen Rekor-Transparenzlog.
+#
+# Installer und Updater prüfen gegen genau diese Workflow-Identität:
+#   --certificate-identity-regexp "^https://github.com/LunaFamily-AI/LunaFamily/\.github/workflows/onprem-signieren\.yml@refs/(heads/main|tags/.*)$"
+#   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+# Werden Organisation oder Repo umbenannt, ändert sich die Identität: dann neu
+# signieren und die Identität in Installer und Updater nachziehen.
+name: On-Prem-Images signieren
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image-Tag der zu signierenden Images (z. B. onprem-<sha> oder onprem)"
+        required: true
+        default: "onprem"
+
+# Minimale Rechte: OIDC-Token für die Signatur, Pakete für die Ablage der
+# Signatur am Image, Repo-Inhalt nur lesen.
+permissions:
+  id-token: write
+  packages: write
+  contents: read
+
+jobs:
+  signieren:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ghcr.io/lunafamily-ai
+      IMAGES: "lunafamily-backend lunafamily-frontend lunafamily-migrate lunafamily-ocr"
+      TAG: ${{ github.event.inputs.tag }}
+      IDENTITAET: "^https://github.com/LunaFamily-AI/LunaFamily/\\.github/workflows/onprem-signieren\\.yml@refs/(heads/main|tags/.*)$"
+      ISSUER: "https://token.actions.githubusercontent.com"
+    steps:
+      - name: Repo auschecken
+        uses: actions/checkout@v4
+
+      - name: cosign bereitstellen (gleiche Version wie Installer und Updater)
+        uses: sigstore/cosign-installer@v3.7.0
+        with:
+          cosign-release: "v2.6.5"
+
+      - name: An der Registry anmelden
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Images per Digest signieren und gegenprüfen
+        run: |
+          set -euo pipefail
+          for image in $IMAGES; do
+            ref="${REGISTRY}/${image}:${TAG}"
+            # Signiert wird der unveränderliche Digest, nicht der Tag.
+            digest="$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}')"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Kein gültiger Digest für $ref: $digest"; exit 1; }
+            cosign sign --yes "${REGISTRY}/${image}@${digest}"
+            cosign verify "${REGISTRY}/${image}@${digest}" \
+              --certificate-identity-regexp "$IDENTITAET" \
+              --certificate-oidc-issuer "$ISSUER" > /dev/null
+            echo "signiert und geprüft: ${image}@${digest}"
+          done
+
+      - name: Compose-Datei signieren (Bundle mit Nachweis)
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes \
+            --bundle docker-compose.onprem.yml.cosign.bundle \
+            docker-compose.onprem.yml
+          cosign verify-blob \
+            --bundle docker-compose.onprem.yml.cosign.bundle \
+            --certificate-identity-regexp "$IDENTITAET" \
+            --certificate-oidc-issuer "$ISSUER" \
+            docker-compose.onprem.yml
+
+      - name: Signatur der Compose-Datei bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-signatur
+          path: docker-compose.onprem.yml.cosign.bundle
