@@ -18,7 +18,6 @@ Deine Daten verlassen niemals dein Haus.
 - 🍎 **Ernährung & Gesundheit** — Kalorien-Tracker, Gewicht, Gesundheitsdaten
 - 📓 **Tagebuch & Notizen** — private Einträge, teilbar innerhalb der Familie
 - ✉️ **Nachrichten** — interne Familien-Kommunikation
-- 💬 **Messenger (WhatsApp)** — Termin-/Aufgaben-Benachrichtigungen über eine selbstgehostete, On-Premise-exklusive WhatsApp-Anbindung (inoffizielle Anbindung, siehe Hinweis in den Einstellungen)
 - 📱 **Mobile-App** — iOS & Android, funktioniert auch offline (automatische Synchronisierung)
 
 ---
@@ -38,7 +37,6 @@ erweiterte Module schaltest du mit einer Lizenz frei.
 | Finanzen & Banking | — | ✅ |
 | Ernährung & Gesundheit | — | ✅ |
 | Tagebuch & Nachrichten | — | ✅ |
-| Messenger (WhatsApp) | — | ✅ |
 | KI-Funktionen | — | ✅ |
 
 > Welche Module aktiv sind, bestimmt deine Lizenz. Ohne Lizenz läuft LunaFamily im
@@ -56,31 +54,65 @@ erweiterte Module schaltest du mit einer Lizenz frei.
 - **Ausgehender Internetzugang** zu `database.clamav.net`, damit der Virenscanner
   seine Signaturen aktuell hält
 - **Docker** + **Docker Compose v2** *(installiert der Installer bei Bedarf automatisch)*
-- Einen **Aktivierungscode** — den bekommst du per E-Mail nach der Registrierung
+- Eine **E-Mail-Adresse** für dein Konto
 
-### 1. Registrieren
+### 1. Registrieren — auf der Homepage oder später im Browser
 
-Registriere dich auf **https://lunafamily.eu/onpremise** mit deiner E-Mail-Adresse.
-Du erhältst eine Bestätigungs-E-Mail und danach deinen **Aktivierungscode**.
+Beide Wege führen zum selben Ergebnis:
 
-### 2. Installieren — ein einziger Befehl
+- **Vorab auf der Homepage:** Registriere dich auf https://lunafamily.eu/onpremise.
+  Du bestätigst deine Adresse mit einem 6-stelligen Code und bekommst danach
+  deinen **Aktivierungscode** per E-Mail. Er gilt 14 Tage.
+- **Erst installieren:** Überspringe diesen Schritt. Der Einrichtungs-Assistent
+  registriert dich nach der Installation im Browser.
 
-Führe auf deinem Server diesen Befehl aus:
+### 2. Installieren — herunterladen, prüfen, ausführen
 
 ```bash
-curl -fsSL https://get.lunafamily.eu | bash -s -- --code DEIN-AKTIVIERUNGS-CODE
+curl -fsSLO https://get.lunafamily.eu/install.sh
+sudo bash install.sh --code DEIN-AKTIVIERUNGSCODE
 ```
 
-Das war's. Der Installer kümmert sich um alles: Lizenz, Datenbank, Sicherheit und Start.
+Ohne Aktivierungscode lässt du `--code` weg.
+
+**Signatur prüfen (empfohlen, vor dem Ausführen):** Jede Fassung von `install.sh` ist
+signiert. Mit [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+stellst du fest, ob die Datei unverändert aus diesem Repository stammt:
+
+```bash
+curl -fsSLO https://get.lunafamily.eu/install.sh.cosign.bundle
+cosign verify-blob \
+  --bundle install.sh.cosign.bundle \
+  --certificate-identity-regexp '^https://github.com/LunaFamily-AI/LunaFamily/\.github/workflows/onprem-signieren\.yml@refs/(heads/main|tags/.*)$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  install.sh
+```
+
+Erscheint `Verified OK`, ist die Datei echt. Bei jeder anderen Ausgabe die Datei
+**nicht ausführen** und support@lunafamily.eu schreiben.
+
+Der Installer kümmert sich um Datenbank, Sicherheit und Start und nennt dir am
+Ende die Adresse deiner Installation und einen Einrichtungscode.
 
 **Empfohlen — mit eigener Domain & öffentlich anerkanntem Zertifikat:**
 
 ```bash
-curl -fsSL https://get.lunafamily.eu | bash -s -- \
-    --code DEIN-AKTIVIERUNGS-CODE \
-    --domain familie.example.de \
-    --email du@example.de
+sudo bash install.sh --domain familie.example.de --email du@example.de
 ```
+
+Kurzform ohne Prüfung: `curl -fsSL https://get.lunafamily.eu/install.sh | sudo bash`
+
+Der Installer lädt die Programmdateien nur von `ghcr.io/lunafamily-ai` oder von
+Adressen unter `lunafamily.eu`. Nennt der Lizenzserver ein anderes Ziel, bricht er ab.
+Wer die Images selbst spiegelt, gibt sein Ziel mit `LF_REGISTRY=<Ziel>` an.
+
+### 3. Einrichten im Browser
+
+Öffne die genannte Adresse. Der Assistent fragt nach dem Einrichtungscode. Hast du
+ohne Aktivierungscode installiert, registrierst du dich hier mit deiner
+E-Mail-Adresse (Code per Mail). Danach legst du das Inhaber-Konto an. Hast du
+schon ein Konto oder ziehst von einer anderen Installation um, wählst du dort
+„Bestehendes Konto verbinden“ bzw. „Umziehen“.
 
 ### Verschlüsselung
 
@@ -106,12 +138,6 @@ Kalender, Gesundheits- und Kontaktdaten laufen im Klartext durch das Netz. Jedes
 im selben Netz kann mitlesen und Sitzungen übernehmen. Über das Netz dürfen so keine
 Familiendaten übertragen werden.
 
-### 3. Loslegen
-
-Öffne anschließend die vom Installer angezeigte Adresse im Browser — `https://<server-ip>`
-bzw. deine Domain — und lege im **Einrichtungs-Assistenten** dein Administrator-Konto an.
-Fertig!
-
 ---
 
 ## Verwaltung
@@ -131,11 +157,11 @@ docker compose -f docker-compose.onprem.yml down
 docker compose -f docker-compose.onprem.yml up -d
 ```
 
-> **Updates kommen derzeit nicht automatisch.** Für ein Update entweder das
-> Installationsskript erneut ausführen (Zugangsdaten, Lizenz und Daten bleiben
-> erhalten) oder die beiden Befehle unter „Auf neueste Version aktualisieren“.
-> Dabei wird die Signatur der Images noch nicht geprüft. Automatische,
-> signaturgeprüfte Updates mit Hinweis im Admin-Bereich sind in Arbeit.
+> **Updates:** Der Installer richtet eine Update-Prüfung ein (systemd-Timer,
+> alle 15 Minuten). In LunaFamily legst du unter Einstellungen → System-Update
+> fest, ob dein Server nur Bescheid gibt (Vorgabe) oder in einem Zeitfenster
+> selbst aktualisiert. Vor jedem Update prüft er die Signatur der Images und
+> legt eine Sicherung an. Abschalten: `systemctl disable --now lunafamily-update.timer`.
 
 ### Virenscanner
 
@@ -154,6 +180,22 @@ Speichern auf Schadsoftware geprüft. Dafür läuft ein eigener Virenscanner
 
 Ist der Scanner nicht erreichbar, lehnt LunaFamily Uploads ab, statt Dateien
 ungeprüft anzunehmen.
+
+### Eigene KI im Heimnetz
+
+Unter **Einstellungen → KI** lässt sich eine eigene KI eintragen, z. B. Ollama
+oder ein OpenAI-kompatibler Server. Erlaubt sind Adressen im Heimnetz
+(`10.x`, `172.16–31.x`, `192.168.x`), auch per `http`.
+
+- **KI auf einem anderen Rechner:** dessen LAN-Adresse eintragen, z. B.
+  `http://192.168.178.120:3000/v1`.
+- **KI auf demselben Rechner:** `http://host.docker.internal:<Port>` eintragen.
+  `localhost` zeigt im Container auf LunaFamily selbst, nicht auf den Rechner.
+  Die KI muss dafür auf der Docker-Schnittstelle lauschen, nicht nur auf
+  `127.0.0.1`.
+- **Gesperrt** sind Link-Local- und Metadaten-Adressen (`169.254.x.x`, `fe80::`).
+- Die frühere Variable `AI_LOCAL_ENDPOINT_ALLOWLIST` in `backend.env` wird dafür
+  nicht mehr gebraucht. Ist sie gesetzt, gilt sie weiter.
 
 ### Daten & Backup
 
@@ -195,17 +237,16 @@ Sicherungen öffnen — auch LunaFamily nicht.
 
 ### Lizenzprüfung und Datenschutz
 
-Ihr Server meldet sich einmal am Tag beim Anbieter, um die Lizenz zu
-bestätigen. Dabei werden nur technische Kennungen übertragen (Installations-
-und Lizenzkennung, Programmversion, Anzahl der Benutzer), keine Daten Ihrer
-Familie. Ohne Verbindung läuft Ihr Server 7 Tage unverändert weiter und
-danach im kostenlosen Umfang; Ihre Daten bleiben lesbar und exportierbar.
+Dein Server meldet sich einmal am Tag beim Anbieter, um die Lizenz zu
+bestätigen. Dabei werden keine Daten deiner Familie übertragen. Ohne
+Verbindung läuft dein Server 7 Tage unverändert weiter und danach im
+kostenlosen Umfang; deine Daten bleiben lesbar und exportierbar.
 
 ## Optionen des Installers
 
 | Option | Beschreibung |
 |---|---|
-| `--code <CODE>` | **Pflicht.** Dein Aktivierungscode aus der E-Mail |
+| `--code <CODE>` | Optional. Aktivierungscode aus der E-Mail; ohne ihn registrierst du dich im Browser |
 | `--domain <DOMAIN>` | Aktiviert HTTPS (Let's Encrypt) für diese Domain |
 | `--email <EMAIL>` | Kontakt-E-Mail für das Zertifikat |
 | `--dir <PFAD>` | Installationsverzeichnis (Standard: `/opt/lunafamily`) |
@@ -216,6 +257,6 @@ danach im kostenlosen Umfang; Ihre Daten bleiben lesbar und exportierbar.
 ## Hilfe & Support
 
 - 🌐 Website: https://lunafamily.eu
-- ✉️ Support: support@lunafamily.online
+- ✉️ Support: support@lunafamily.eu
 
 Deine Familie. Deine Daten. Dein Server.

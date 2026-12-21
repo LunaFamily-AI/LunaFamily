@@ -224,6 +224,11 @@ services:
       # paddle (CPU mit AVX) oder tesseract; install.sh setzt den Wert nach
       # der CPU. auto entscheidet im Container genauso.
       OCR_ENGINE: ${OCR_ENGINE:-auto}
+      # Schwache oder ausgelastete CPU (in .env änderbar): eine Erkennung zur
+      # Zeit, Tesseract mit einem Thread, Zeitlimit je Seite in Sekunden.
+      OCR_PARALLEL: ${OCR_PARALLEL:-1}
+      OMP_THREAD_LIMIT: ${OCR_OMP_THREAD_LIMIT:-1}
+      OCR_TESSERACT_ZEITLIMIT_S: ${OCR_TESSERACT_ZEITLIMIT_S:-180}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
       interval: 30s
@@ -379,6 +384,10 @@ services:
     # über Updates (Neuanlegen des Containers) gleich.
     hostname: lunafamily
     restart: unless-stopped
+    # Eine eigene KI auf demselben Rechner: Im Container zeigt localhost auf
+    # den Container selbst; host.docker.internal erreicht den Rechner.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     env_file:
       - ./backend.env
     environment:
@@ -390,6 +399,11 @@ services:
       # (loader.onprem.js) bricht zusätzlich ab, falls doch etwas ankommt.
       # Gegen root auf dem eigenen Host schützt das nicht.
       NODE_OPTIONS: ""
+      # Im Container immer an alle Schnittstellen binden, mit Vorrang vor
+      # backend.env: Ein aus einer nativen Installation übernommenes
+      # LISTEN_HOST=127.0.0.1 ließe sonst nur den Healthcheck im Container
+      # durch — Portfreigabe und Frontend erreichten das Backend nicht.
+      LISTEN_HOST: 0.0.0.0
       # fix-authorization-guards 8.3: Start abbrechen statt nur protokollieren,
       # wenn eine Route ohne Modul- oder Rechte-Angabe registriert wird. Solche
       # Routen antworten dauerhaft mit 403, ohne Fehlermeldung. Bekannte
@@ -439,8 +453,16 @@ services:
       # bis 2026-09-29 war hier nichts eingebunden, jede Sicherung wäre mit
       # dem nächsten Update verschwunden.
       BACKUP_STORAGE_PATH: /var/backups/lunafamily
+      # Update-Zeitplan und -Stand (onprem-update-zeitfenster): Das Backend
+      # schreibt zeitplan.json, der Host-Updater (update-onprem.sh) status.json.
+      # Der Updater bleibt das einzige Programm mit Docker-Rechten.
+      LF_UPDATE_DIR: /var/lib/lunafamily/update
       # Texterkennung und PDF-Rasterung (lunafamily-ocr, internes Netz).
       OCR_SERVICE_URL: http://lunafamily-ocr:8000
+      # Texterkennung (in .env änderbar): Aufträge gleichzeitig und Zeitlimit
+      # des Backends je Seite (s) — größer als das Zeitlimit im OCR-Dienst.
+      OCR_JOB_PARALLEL: ${OCR_JOB_PARALLEL:-1}
+      OCR_ZEITLIMIT_S: ${OCR_ZEITLIMIT_S:-300}
     secrets:
       - db_app_password
       - jwt_secret
@@ -456,6 +478,9 @@ services:
       - ./uploads:/app/backend/uploads:rw
       - ./logs:/app/backend/logs:rw
       - ./backups:/var/backups/lunafamily:rw
+      # Nur zeitplan.json/status.json — Sicherungen und Zustand des Updaters
+      # liegen außerhalb (update-sicherungen/, update-intern/).
+      - ./update:/var/lib/lunafamily/update:rw
       # Teil des Lizenz-Fingerabdrucks (nur lesen, s. hostname oben)
       - /etc/machine-id:/etc/machine-id:ro
     networks:

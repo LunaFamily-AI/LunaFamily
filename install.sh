@@ -3,15 +3,19 @@
 # LunaFamily — On-Premise One-Command-Installer
 # ============================================================================
 # Installiert die On-Premise-Version (Single-Tenant) auf einem Kundenserver.
-# Der Kunde registriert sich vorher per E-Mail auf https://lunafamily.eu/onpremise
-# und erhält einen Aktivierungscode. Danach genügt EIN Befehl:
+# Registrierung und Aktivierung erfolgen danach im Browser, im
+# Einrichtungs-Assistenten der Installation. Empfohlen: herunterladen,
+# prüfen, ausführen:
 #
-#   curl -fsSL https://get.lunafamily.eu | bash -s -- --code XXXX-XXXX-XXXX
+#   curl -fsSLO https://get.lunafamily.eu/install.sh
+#   sudo bash install.sh
 #
 # Mit eigener Domain und automatischem HTTPS (Caddy + Let's Encrypt):
 #
-#   curl -fsSL https://get.lunafamily.eu | bash -s -- \
-#       --code XXXX-XXXX-XXXX --domain familie.example.de --email admin@example.de
+#   sudo bash install.sh --domain familie.example.de --email admin@example.de
+#
+# Kurzform (ohne Prüfung): curl -fsSL https://get.lunafamily.eu/install.sh | sudo bash
+# Wer schon einen Aktivierungscode hat, kürzt mit --code XXXX-XXXX-XXXX ab.
 #
 # TLS ist IMMER an. Ohne --domain stellt Caddy selbst ein Zertifikat aus
 # (`tls internal`), damit die Installation im Heimnetz erreichbar bleibt, ohne
@@ -20,7 +24,8 @@
 #
 # Was das Skript tut:
 #   1. Prüft Docker + Docker Compose (bietet Installation an)
-#   2. Aktiviert die Installation beim Lizenzserver (Lizenz + Registry-Zugang)
+#   2. Nur mit --code/--recover: aktiviert die Installation beim Lizenzserver;
+#      sonst geschieht das im Browser-Assistenten
 #   3. Generiert lokale Secrets (DB-Passwort, JWT-Zugang, JWT-Refresh,
 #      JWT-2FA, Encryption-Keys)
 #   4. Lädt Compose-Stack, zieht Images, startet alles
@@ -46,10 +51,6 @@ BASE_DOMAIN="${LF_BASE_DOMAIN:-lunafamily.eu}"
 # Lizenzserver (Aktivierung, Wiederherstellung, Heartbeat): neutraler Name
 # lizenz.<Basis-Domain>; nur die On-Prem-Pfade sind dort freigegeben.
 ACTIVATION_URL="${LF_ACTIVATION_URL:-https://lizenz.${BASE_DOMAIN}/api}"
-# Ort der Begleitdateien (Compose, Caddyfile): get.<Basis-Domain> leitet zum Download bei GitHub weiter
-# (Abrufe werden gezählt). Die Downloads folgen der Weiterleitung (-L), bleiben aber
-# über die ganze Kette bei https (--proto-redir).
-ASSET_BASE_URL="${LF_ASSET_BASE_URL:-https://get.${BASE_DOMAIN}}"
 # Rückruf-Adresse des OAuth-Relays (Microsoft/Google), abgeleitet
 OAUTH_RELAY_URL="${LF_OAUTH_RELAY_URL:-https://app.${BASE_DOMAIN}/api/oauth/relay}"
 # Öffentliche Images auf GHCR (kein Login nötig); überschreibbar mit LF_REGISTRY.
@@ -100,11 +101,15 @@ usage() {
 LunaFamily On-Premise Installer
 
 Verwendung:
+  install.sh [Optionen]
   install.sh --code <AKTIVIERUNGSCODE> [Optionen]
   install.sh --recover <KONTO-E-MAIL> [Optionen]
 
-Pflicht (eines von beiden):
-  --code <CODE>          Aktivierungscode aus der Registrierungs-E-Mail
+Ohne --code und --recover startet LunaFamily im Einrichtungsmodus: Registrierung,
+Code-Eingabe oder Umzug erledigst du danach im Browser.
+
+Optional (eines von beiden):
+  --code <CODE>          Aktivierungscode, falls du schon einen hast
   --recover <E-MAIL>     Bestehende Lizenz auf diesen Server holen (nach
                          Serververlust, Neuinstallation oder Umzug). Liegt die
                          bisherige data/license.lic hier, geht es sofort;
@@ -149,17 +154,25 @@ Weitere Optionen:
   --ocr-engine <E>       Texterkennung: paddle (braucht AVX) oder tesseract.
                          Vorgabe: nach CPU — paddle mit AVX, sonst tesseract.
   --assets <ORDNER>      Compose-Datei und Caddyfile aus diesem Ordner statt
-                         aus dem Netz (z. B. onprem/ eines geprüften Checkouts).
+                         aus dem signaturgeprüften Programmpaket. Ohne
+                         Signaturprüfung — nur für einen selbst geprüften Ordner.
   --kein-start           Alles einrichten (Lizenz, Secrets, Konfiguration), aber
                          nichts starten — für eine Datenübernahme vor dem ersten
                          Start. Danach install.sh mit denselben Optionen erneut.
+  --kein-pull            Images liegen schon lokal (docker load): nur ziehen, was
+                         erreichbar ist, und mit lokalen Images starten
+                         (auch LF_KEIN_PULL=1).
+  --lizenz-uebernehmen   Umzug derselben Installation: data/license.lic (und ggf.
+                         Instanzschlüssel/Heartbeat-Kette) liegt schon hier —
+                         keine neue Aktivierung, keine neue Instanz.
   --yes                  Keine Rückfragen (z.B. Docker-Auto-Installation bestätigen)
   -h, --help             Diese Hilfe
 
 Beispiele:
-  install.sh --code ABCD-1234-WXYZ
-  install.sh --code ABCD-1234-WXYZ --domain familie.example.de --email me@example.de
-  install.sh --code ABCD-1234-WXYZ --plain-http    # eigener Reverse Proxy davor
+  install.sh
+  install.sh --domain familie.example.de --email me@example.de
+  install.sh --plain-http --public-url https://familie.example.de   # eigener Reverse Proxy davor
+  install.sh --code ABCD-1234-WXYZ                  # mit vorhandenem Code
   install.sh --recover familie@example.de           # Lizenz wiederherstellen
 EOF
 }
@@ -183,6 +196,8 @@ while [ $# -gt 0 ]; do
     --assets) ASSET_VERZ="${2:-}"; shift 2 ;;
     --ocr-engine) OCR_ENGINE_ARG="${2:-}"; shift 2 ;;
     --kein-start) KEIN_START="true"; shift ;;
+    --kein-pull) KEIN_PULL="true"; shift ;;
+    --lizenz-uebernehmen) LIZENZ_UEBERNEHMEN="true"; shift ;;
     --yes|-y) ASSUME_YES="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unbekannte Option: $1 (--help für Hilfe)" ;;
@@ -383,11 +398,24 @@ PY
   fi
 }
 
+# Fest eingebaute Ziele für die Images: genau ghcr.io/lunafamily-ai oder ein Host
+# unter lunafamily.eu. Docker spricht sie ohne Schema und ohne Port immer über
+# https an; beides ist deshalb hier nicht erlaubt. Verglichen wird der ganze,
+# zerlegte Name, nicht der Textanfang. Gleichlautend in update-onprem.sh.
+registry_erlaubt() { # registry_erlaubt <Präfix>
+  local teil='[a-z0-9]+([._-][a-z0-9]+)*'
+  [ "$1" = "ghcr.io/lunafamily-ai" ] && return 0
+  [[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)*lunafamily\.eu(/${teil})*$ ]]
+}
+
 # registry_aus_antwort <Antwort-JSON>: Registry-Angaben der Aktivierungsantwort übernehmen.
-# - REGISTRY wird NUR aus registry.imagePrefix (vollständiger Image-Pfad, z.B. ghcr.io/lunafamily-ai) überschrieben;
-#   ein leerer Wert lässt die Vorgabe stehen. registry.server dient nur als Login-Host: Als Präfix wäre er
-#   unvollständig (ghcr.io statt ghcr.io/lunafamily-ai), der Pull scheiterte.
-# - Login-Host: registry.server, sonst der Host-Anteil von REGISTRY.
+# - REGISTRY kommt NUR aus registry.imagePrefix (vollständiger Image-Pfad) und nur,
+#   wenn registry_erlaubt ihn kennt; sonst Abbruch, bevor etwas geladen wird.
+#   Ein leerer Wert lässt die Vorgabe stehen.
+# - registry.server ist nur der Login-Host und muss der Host von REGISTRY sein,
+#   sonst gingen die Zugangsdaten an einen fremden Rechner.
+# - Hat der Betreiber LF_REGISTRY gesetzt, gilt seine Wahl: Das Präfix der Antwort
+#   zählt nicht, Zugangsdaten nur, wenn sie ausdrücklich für diesen Host sind.
 # - REG_USER/REG_PASS leer = öffentliche Images, kein docker login.
 registry_aus_antwort() {
   local antwort="$1" prefix
@@ -395,8 +423,37 @@ registry_aus_antwort() {
   REG_SERVER="$(json_get "$antwort" '.registry.server')"
   REG_USER="$(json_get "$antwort" '.registry.username')"
   REG_PASS="$(json_get "$antwort" '.registry.password')"
-  [ -n "$prefix" ] && REGISTRY="$prefix"
+  if [ -n "${LF_REGISTRY:-}" ]; then
+    if [ "$REG_SERVER" != "${REGISTRY%%/*}" ]; then REG_SERVER=""; REG_USER=""; REG_PASS=""; fi
+    return 0
+  fi
+  if [ -n "$prefix" ]; then
+    registry_erlaubt "$prefix" || registry_abbruch "$prefix"
+    REGISTRY="$prefix"
+  fi
+  if [ -n "$REG_SERVER" ] && [ "$REG_SERVER" != "${REGISTRY%%/*}" ]; then registry_abbruch "$REG_SERVER"; fi
   return 0
+}
+registry_abbruch() { # registry_abbruch <abgelehntes Ziel>
+  die "Der Lizenzserver nennt ein unbekanntes Ziel für die Programmdateien ($(printf '%s' "$1" | tr -cd 'A-Za-z0-9._:/-' | cut -c1-100)). Es wurde nichts geladen. Bitte support@lunafamily.eu melden. Die Lizenz ist gespeichert; weiter geht es danach mit --lizenz-uebernehmen statt --code."
+}
+
+# registry_festhalten: REGISTRY für Compose und Updater in die .env. Ein dort schon
+# eingetragenes fremdes Ziel gilt nur, wenn es der Betreiber gewählt hat (LF_REGISTRY;
+# vermerkt als REGISTRY_VOM_BETREIBER=ja).
+registry_festhalten() {
+  local alt
+  alt="$(sed -n 's/^REGISTRY=//p' .env 2>/dev/null | tail -1 || true)"
+  if [ -n "${LF_REGISTRY:-}" ]; then
+    set_env REGISTRY "$LF_REGISTRY"
+    set_env REGISTRY_VOM_BETREIBER ja
+  elif [ -n "$alt" ]; then
+    registry_erlaubt "$alt" || grep -q '^REGISTRY_VOM_BETREIBER=ja$' .env \
+      || die "In $INSTALL_DIR/.env steht ein unbekanntes Ziel für die Programmdateien (REGISTRY). Ist es gewollt, install.sh mit LF_REGISTRY=<Ziel> aufrufen; sonst die Zeile löschen."
+    REGISTRY="$alt"
+  else
+    set_env REGISTRY "$REGISTRY"
+  fi
 }
 
 # json_body <schlüssel> <wert> ... → JSON-Objekt aus Zeichenketten, sauber
@@ -445,7 +502,13 @@ ok "Docker $(docker --version | awk '{print $3}' | tr -d ',') + Compose vorhande
 step "Installationsverzeichnis vorbereiten: $INSTALL_DIR"
 mkdir -p "$INSTALL_DIR" || die "Konnte $INSTALL_DIR nicht anlegen (Rechte? 'sudo'?)"
 cd "$INSTALL_DIR"
-mkdir -p secrets data uploads logs backups
+mkdir -p secrets data uploads logs backups update
+# Update-Ablage (onprem-update-zeitfenster): Das Backend schreibt dort den
+# Zeitplan (zeitplan.json), der Host-Updater den Stand (status.json). Eigener
+# Zustand und Sicherungen des Updaters liegen NICHT dort, sondern in
+# update-intern/ und update-sicherungen/ (root, 700, in keinem Container).
+mkdir -p update-intern update-sicherungen
+chmod 700 update-intern update-sicherungen
 # Sicherungen sind vollständige Abzüge der Familien-Datenbank — nur der
 # Backend-Container darf hinein (Rechte unten, nach den Secrets).
 chmod 700 backups
@@ -613,8 +676,23 @@ if [ "$IS_UPDATE" = "false" ] && [ -n "$RECOVER_EMAIL" ]; then
   zugang_uebergeben "$HTTP_RESP"
   warn "Die Wiederherstellung liefert keinen Registry-Zugang — die Images müssen öffentlich oder bereits eingeloggt sein."
 
+elif [ "$IS_UPDATE" = "false" ] && [ "${LIZENZ_UEBERNEHMEN:-false}" = "true" ]; then
+  # Umzug DERSELBEN Installation (z. B. nativ → Docker auf demselben Rechner):
+  # Lizenz, Instanzschlüssel und Heartbeat-Kette liegen schon in data/. Keine
+  # neue Aktivierung — sonst entstünde eine neue Instanz, die die alte ablöst,
+  # und der Rückweg wäre verbaut.
+  [ -z "$CODE" ] && [ -z "$RECOVER_EMAIL" ] || die "--lizenz-uebernehmen schliesst --code und --recover aus."
+  [ -s data/license.lic ] || die "--lizenz-uebernehmen: data/license.lic fehlt."
+  step "Übernehme vorhandene Lizenz"
+  ok "Lizenz aus data/license.lic übernommen — keine neue Aktivierung"
+
+elif [ "$IS_UPDATE" = "false" ] && [ -z "$CODE" ]; then
+  # Einrichtungsmodus: ohne Lizenz startet das
+  # Backend den Assistenten; dort Registrierung, Code-Eingabe oder Umzug.
+  step "Einrichtung im Browser"
+  ok "Kein Aktivierungscode nötig — Registrierung und Aktivierung erfolgen im Assistenten"
+
 elif [ "$IS_UPDATE" = "false" ]; then
-  [ -n "$CODE" ] || { usage; die "--code <AKTIVIERUNGSCODE> oder --recover <E-MAIL> ist erforderlich (siehe Registrierungs-E-Mail)."; }
 
   step "Aktiviere Installation beim Lizenzserver"
   FINGERPRINT="$(host_fingerprint)"
@@ -633,16 +711,22 @@ elif [ "$IS_UPDATE" = "false" ]; then
     cp_post "$ACTIVATION_URL/onprem/v1/self-service/activate" "$ACTIVATE_BODY" \
       || die "Aktivierung fehlgeschlagen. Internet/Firewall ok?"
   fi
+  # Konto derselben E-Mail-Adresse wird gerade geschlossen: Datum nennen, kein „Code gültig?“.
+  if [ "$HTTP_STATUS" = "409" ] && [ "$(json_get "$HTTP_RESP" '.code')" = "ACCOUNT_DELETION_PENDING" ]; then
+    SCHLIESSUNG="$(json_get "$HTTP_RESP" '.schliessungAm' || true)"
+    SCHLIESSUNG="$(TZ=Europe/Berlin date -d "$SCHLIESSUNG" +%d.%m.%Y 2>/dev/null || printf '%s' "$SCHLIESSUNG" | cut -c1-10)"
+    die "Das bestehende Konto dieser E-Mail-Adresse wird ${SCHLIESSUNG:+am $SCHLIESSUNG }geschlossen. Danach ist eine neue Registrierung möglich."
+  fi
   case "$HTTP_STATUS" in 2??) ;; *) die "Aktivierung fehlgeschlagen ($HTTP_STATUS): $(json_get "$HTTP_RESP" '.message' || true) Code gültig?";; esac
 
   LICENSE_TOKEN="$(json_get "$HTTP_RESP" '.licenseToken')"
   [ -n "$LICENSE_TOKEN" ] && kette_aus_antwort "$HTTP_RESP" "$(json_get "$HTTP_RESP" '.instanceId')" data/heartbeat-kette.json
-  registry_aus_antwort "$HTTP_RESP"
 
   [ -n "$LICENSE_TOKEN" ] || die "Server-Antwort enthielt keinen Lizenz-Token."
   printf '%s' "$LICENSE_TOKEN" > data/license.lic
   ok "Lizenz erhalten und unter data/license.lic gespeichert"
   zugang_uebergeben "$HTTP_RESP"
+  registry_aus_antwort "$HTTP_RESP"   # nach dem Speichern: Der Code ist verbraucht
 
   if [ -n "$REG_USER" ] && [ -n "$REG_PASS" ]; then
     REG_HOST="${REG_SERVER:-${REGISTRY%%/*}}"   # Login-Host: server, sonst Host-Anteil von REGISTRY
@@ -703,6 +787,10 @@ fi
 BACKEND_UID=65532
 chown -R "$BACKEND_UID:$BACKEND_UID" data uploads logs backups 2>/dev/null || true
 chmod 700 backups
+# Update-Ablage: das Backend legt zeitplan.json atomar an (tmp + rename) —
+# braucht Schreibrecht im Verzeichnis; Dateien des Updaters bleiben root (644).
+chown "$BACKEND_UID:$BACKEND_UID" update 2>/dev/null || true
+chmod 750 update
 for s in jwt_secret jwt_refresh_secret jwt_2fa_secret smtp_pass; do
   chown "$BACKEND_UID:$BACKEND_UID" "secrets/$s.txt" 2>/dev/null || true
   chmod 600 "secrets/$s.txt"
@@ -841,7 +929,7 @@ set_backend_env CLAMAV_HOST lunafamily-clamav
 set_backend_env CLAMAV_PORT 3310
 
 # Registry-Variable für Compose persistieren (Updater & Pull nutzen sie)
-grep -q '^REGISTRY=' .env 2>/dev/null || printf 'REGISTRY=%s\n' "$REGISTRY" >> .env
+registry_festhalten
 
 # EVOLUTION_API_KEY auch in .env (für docker-compose-Variablensubstitution im
 # lunafamily-evolution-api-Container — env_file gilt nur fürs Backend, nicht
@@ -854,16 +942,71 @@ elif ! grep -q '^EVOLUTION_API_KEY=.\+' .env 2>/dev/null && grep -q '^EVOLUTION_
   grep '^EVOLUTION_API_KEY=' backend.env | head -n1 >> .env
 fi
 
-# ─── 5. Compose-Stack & ggf. Caddy laden ─────────────────────────────────────
+# ─── Prüfwerkzeug und Begleitdateien ─────────────────────────────────────────
+# Compose-Datei und Caddyfile bestimmen, wie LunaFamily auf diesem Server läuft.
+# Sie kommen deshalb nicht per Download, sondern aus dem signierten
+# Migrate-Abbild — aus genau dem Digest, dessen Signatur geprüft wurde (wie
+# beim Updater). Ohne gültige Signatur keine Installation. Nur --assets
+# (eigener Ordner, Wahl des Betreibers) umgeht das.
+COSIGN_VERSION="v2.6.5"
+COSIGN_SHA256_AMD64="c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644"
+COSIGN_SHA256_ARM64="426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7"
+
+# cosign in fester Version mit fester Prüfsumme. Rückgabe 1 = nicht verfügbar.
+cosign_bereitstellen() {
+  command -v cosign >/dev/null 2>&1 && return 0
+  [ "$(id -u)" -eq 0 ] || return 1
+  local arch soll tmp
+  case "$(uname -m)" in
+    x86_64|amd64)  arch=amd64; soll="$COSIGN_SHA256_AMD64" ;;
+    aarch64|arm64) arch=arm64; soll="$COSIGN_SHA256_ARM64" ;;
+    *) return 1 ;;
+  esac
+  tmp="$(mktemp)"
+  if curl -fsSL --proto '=https' --proto-redir '=https' "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${arch}" -o "$tmp" \
+     && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$soll" ]; then
+    install -m 755 "$tmp" /usr/local/bin/cosign; rm -f "$tmp"; return 0
+  fi
+  rm -f "$tmp"; return 1
+}
+
+# Setzt BEGLEIT_VERZ (0700, wird am Ende entfernt) mit docker-compose.onprem.yml
+# und — falls im Abbild — Caddyfile.onprem.
+begleitdateien_aus_abbild() {
+  local abbild="${REGISTRY}/lunafamily-migrate:onprem" digest cid
+  cosign_bereitstellen \
+    || die "Das Prüfwerkzeug cosign ${COSIGN_VERSION} ließ sich nicht einrichten (Internet? Architektur $(uname -m)?). Ohne Prüfung wird nichts installiert."
+  if [ "${KEIN_PULL:-false}" != "true" ] && [ "${LF_KEIN_PULL:-}" != "1" ]; then
+    docker pull -q "$abbild" >/dev/null || die "Programmpaket $abbild nicht ladbar (Netzwerk/Registry-Zugang prüfen)."
+  fi
+  digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$abbild" 2>/dev/null \
+            | grep -F "${REGISTRY}/lunafamily-migrate@sha256:" | head -n1)"
+  [ -n "$digest" ] || die "Kennung (Digest) von $abbild nicht ermittelbar — ohne sie keine Signaturprüfung."
+  cosign initialize >/dev/null 2>&1 || true
+  cosign verify "$digest" \
+      --certificate-identity-regexp "$SIGNIER_IDENTITAET" \
+      --certificate-oidc-issuer "$SIGNIER_ISSUER" >/dev/null 2>&1 \
+    || die "Signatur des Programmpakets nicht bestätigt ($digest). Es wurde nichts installiert. Bitte support@lunafamily.eu melden."
+  ok "Signatur geprüft: ${digest##*@}"
+  BEGLEIT_VERZ="$(mktemp -d)"; chmod 700 "$BEGLEIT_VERZ"
+  trap 'rm -rf "${BEGLEIT_VERZ:-/nonexistent}"' EXIT
+  cid="$(docker create "$digest" 2>/dev/null)" || die "Programmpaket nicht anlegbar."
+  docker cp "$cid:/onprem/docker-compose.onprem.yml" "$BEGLEIT_VERZ/docker-compose.onprem.yml" >/dev/null 2>&1 \
+    || { docker rm "$cid" >/dev/null 2>&1; die "Compose-Datei fehlt im Programmpaket."; }
+  docker cp "$cid:/onprem/Caddyfile.onprem" "$BEGLEIT_VERZ/Caddyfile.onprem" >/dev/null 2>&1 || true
+  docker rm "$cid" >/dev/null 2>&1 || true
+}
+
+# ─── 5. Compose-Stack & ggf. Caddy übernehmen ────────────────────────────────
 if [ -n "$ASSET_VERZ" ]; then
   step "Compose-Stack aus $ASSET_VERZ übernehmen"
   install -m 644 "$ASSET_VERZ/docker-compose.onprem.yml" "$COMPOSE_FILE" || die "Konnte $COMPOSE_FILE nicht kopieren."
 else
-  step "Compose-Stack herunterladen"
-  curl -fsSL --proto '=https' --proto-redir '=https' "$ASSET_BASE_URL/$COMPOSE_FILE" -o "$COMPOSE_FILE" \
-    || die "Konnte $COMPOSE_FILE nicht von $ASSET_BASE_URL laden."
+  step "Compose-Stack aus dem signaturgeprüften Programmpaket holen"
+  begleitdateien_aus_abbild
+  install -m 644 "$BEGLEIT_VERZ/docker-compose.onprem.yml" "$COMPOSE_FILE" || die "Konnte $COMPOSE_FILE nicht übernehmen."
 fi
-ok "$COMPOSE_FILE geladen"
+ok "$COMPOSE_FILE übernommen"
 
 # ─── 5b. TLS ─────────────────────────────────────────────────────────────────
 # TLS ist die Vorgabe, nicht die Option. Bis zum 2026-09-11 lieferte ein Lauf ohne --domain die
@@ -882,8 +1025,9 @@ case "$TLS_MODE" in
     if [ -n "$ASSET_VERZ" ]; then
       install -m 644 "$ASSET_VERZ/Caddyfile.onprem" Caddyfile || die "Konnte Caddyfile.onprem nicht kopieren."
     else
-      curl -fsSL --proto '=https' --proto-redir '=https' "$ASSET_BASE_URL/Caddyfile.onprem" -o Caddyfile \
-        || die "Konnte Caddyfile.onprem nicht laden."
+      [ -f "$BEGLEIT_VERZ/Caddyfile.onprem" ] \
+        || die "Das Programmpaket enthält noch keine Caddyfile (ältere Ausgabe). Bitte später erneut versuchen oder support@lunafamily.eu melden."
+      install -m 644 "$BEGLEIT_VERZ/Caddyfile.onprem" Caddyfile || die "Konnte Caddyfile.onprem nicht übernehmen."
     fi
     set_env LF_DOMAIN "$DOMAIN"
     [ -n "$ADMIN_EMAIL" ] && set_env LF_ACME_EMAIL "$ADMIN_EMAIL"
@@ -896,10 +1040,8 @@ case "$TLS_MODE" in
 
   internal)
     step "HTTPS aktivieren (selbst ausgestelltes Zertifikat)"
-    # Bewusst hier geschrieben statt heruntergeladen: ein zusaetzliches Asset
-    # am Ablageort der Begleitdateien (ASSET_BASE_URL) waere eine weitere Stelle, die bei einer
-    # Veroeffentlichung vergessen werden kann — und dann scheitert jede
-    # Installation ohne Domain. Die Datei ist kurz genug, um sie mitzuliefern.
+    # Bewusst hier geschrieben: Der Installer selbst ist signiert, die Datei
+    # ist kurz genug, um sie mitzuliefern.
     #
     # Kein HSTS: Der Zugang laeuft ueber eine IP-Adresse, und fuer IP-Adressen
     # gilt HSTS ohnehin nicht. Auf einen spaeter vergebenen Hostnamen gesetzt
@@ -982,23 +1124,40 @@ if [ "$KEIN_START" = "true" ]; then
 fi
 
 # ─── 6. Starten ──────────────────────────────────────────────────────────────
-step "Images ziehen (kann beim ersten Mal dauern)"
-docker compose -f "$COMPOSE_FILE" "${COMPOSE_PROFILE_ARGS[@]}" pull \
-  || die "docker compose pull fehlgeschlagen (Registry-Login/Netzwerk prüfen)."
+# --kein-pull / LF_KEIN_PULL=1: Images liegen schon lokal (z. B. per docker load
+# ohne Registry-Zugang). Gezogen wird trotzdem, was geht; Fehlschläge zählen
+# nicht. Gestartet wird mit --pull never — fehlt ein Image lokal, bricht der
+# Start klar ab statt mit einem anderen Stand zu laufen.
+[ "${LF_KEIN_PULL:-}" = "1" ] && KEIN_PULL="true"
+UP_PULL=()
+if [ "${KEIN_PULL:-false}" = "true" ]; then
+  step "Images ziehen, soweit erreichbar (--kein-pull: lokale Images zählen)"
+  docker compose -f "$COMPOSE_FILE" "${COMPOSE_PROFILE_ARGS[@]}" pull --ignore-pull-failures \
+    || warn "Nicht alle Images ließen sich ziehen — es gelten die lokal vorhandenen."
+  UP_PULL=(--pull never)
+else
+  step "Images ziehen (kann beim ersten Mal dauern)"
+  docker compose -f "$COMPOSE_FILE" "${COMPOSE_PROFILE_ARGS[@]}" pull \
+    || die "docker compose pull fehlgeschlagen (Registry-Login/Netzwerk prüfen)."
+fi
 
 step "Stack starten"
-docker compose -f "$COMPOSE_FILE" "${COMPOSE_PROFILE_ARGS[@]}" up -d \
-  || die "docker compose up fehlgeschlagen."
+docker compose -f "$COMPOSE_FILE" "${COMPOSE_PROFILE_ARGS[@]}" up -d "${UP_PULL[@]}" \
+  || die "docker compose up fehlgeschlagen${KEIN_PULL:+ (--kein-pull: fehlt ein Image lokal?)}."
 
 # ─── 7. Health-Check abwarten ────────────────────────────────────────────────
 step "Warte auf Backend (Health-Check)"
 HEALTH_URL="http://127.0.0.1:4033/api/health"
-ATTEMPTS=60
+# Wartezeit in Sekunden (LF_HEALTH_WARTEN, Vorgabe 180): langsame Rechner bzw.
+# große Bestände brauchen beim ersten Start länger.
+ATTEMPTS=$(( ${LF_HEALTH_WARTEN:-180} / 3 ))
 i=0
 until curl -fsS "$HEALTH_URL" >/dev/null 2>&1; do
   i=$((i + 1))
   if [ "$i" -ge "$ATTEMPTS" ]; then
-    warn "Backend wurde nach $((ATTEMPTS * 3))s nicht gesund. Logs prüfen:"
+    warn "Backend wurde nach $((ATTEMPTS * 3))s nicht gesund. Platte: $(df --output=pcent / | tail -1 | tr -d ' ') belegt (ab 90 % meldet das Backend „krank“). Logs prüfen:"
+    printf '   Letzte Antwort: %s\n' "$(curl -sS -o /dev/null -w 'HTTP %{http_code}' --max-time 5 "$HEALTH_URL" 2>&1 | head -1)"
+    printf '   Container-Status: %s\n' "$(docker inspect -f '{{.State.Health.Status}}' lunafamily-backend 2>/dev/null || echo unbekannt)"
     printf '   docker compose -f %s logs -f lunafamily-backend\n' "$COMPOSE_FILE"
     die "Health-Check fehlgeschlagen."
   fi
@@ -1092,37 +1251,21 @@ einspielen_waechter_einrichten "$INSTALL_DIR" "$COMPOSE_FILE" "${COMPOSE_PROFILE
 #      wie in der CI, die signiert).
 #   2. update-onprem.sh aus dem Migrate-Abbild holen, nachdem dessen Signatur
 #      stimmt (docker cp, wird hier nicht ausgeführt).
-#   3. systemd-Timer: täglich nachts, mit Zufallsversatz, damit nicht alle
-#      Installationen gleichzeitig die Registry belasten.
+#   3. systemd-Timer alle 15 Minuten: `update-onprem.sh --wenn-fenster` liest
+#      den Zeitplan aus LunaFamily (Einstellungen → System-Update; Vorgabe
+#      „nur benachrichtigen“, K-U1) und installiert nur im gewählten Fenster
+#      oder auf „Jetzt aktualisieren“ — vorher Platz-Schutz und Sicherung.
+#      Kennt der geholte Updater --wenn-fenster noch nicht (älteres Abbild),
+#      bleibt es beim täglichen Timer von früher.
 # Abschalten: systemctl disable --now lunafamily-update.timer
-COSIGN_VERSION="v2.6.5"
-COSIGN_SHA256_AMD64="c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644"
-COSIGN_SHA256_ARM64="426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7"
 
 updater_einrichten() {
   local verz="$1" datei="$2" profile="$3"
   command -v systemctl >/dev/null 2>&1 || { warn "Kein systemd — automatische Updates nicht eingerichtet (Update von Hand: $verz/update-onprem.sh)."; return 0; }
   [ "$(id -u)" -eq 0 ] || { warn "Nicht als root — automatische Updates nicht eingerichtet."; return 0; }
 
-  # 1. cosign
-  if ! command -v cosign >/dev/null 2>&1; then
-    local arch soll tmp
-    case "$(uname -m)" in
-      x86_64|amd64)  arch=amd64; soll="$COSIGN_SHA256_AMD64" ;;
-      aarch64|arm64) arch=arm64; soll="$COSIGN_SHA256_ARM64" ;;
-      *) warn "Unbekannte Architektur $(uname -m) — cosign nicht installiert, keine automatischen Updates."; return 0 ;;
-    esac
-    tmp="$(mktemp)"
-    if curl -fsSL "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-${arch}" -o "$tmp" \
-       && [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$soll" ]; then
-      install -m 755 "$tmp" /usr/local/bin/cosign
-    else
-      rm -f "$tmp"
-      warn "cosign ${COSIGN_VERSION} konnte nicht geladen oder die Prüfsumme stimmt nicht — keine automatischen Updates."
-      return 0
-    fi
-    rm -f "$tmp"
-  fi
+  # 1. cosign (schon bei Schritt 5 bereitgestellt, außer mit --assets)
+  cosign_bereitstellen || { warn "cosign nicht verfügbar — keine automatischen Updates."; return 0; }
 
   # 2. Updater aus dem geprüften Migrate-Abbild
   local abbild="${REGISTRY}/lunafamily-migrate:onprem" cid
@@ -1146,6 +1289,17 @@ updater_einrichten() {
   # 3. Timer. COMPOSE_PROFILES gibt dem Updater das Profil mit (with-tls → Caddy).
   local env_profile=""
   case "$profile" in *with-tls*) env_profile="Environment=COMPOSE_PROFILES=with-tls" ;; esac
+  if grep -q -- '--wenn-fenster' "$verz/update-onprem.sh"; then
+    # Zeitfenster aus LunaFamily: alle 15 Minuten nachsehen (Anforderungen,
+    # Fenster, Bewährung, Status). Der Updater schreibt die Einheiten selbst
+    # (eine Quelle, dieselbe, mit der er Bestandsinstallationen umstellt).
+    COMPOSE_FILE="${verz}/${datei}" COMPOSE_PROFILES="${env_profile#Environment=COMPOSE_PROFILES=}" \
+      "$verz/update-onprem.sh" --timer-einrichten >/dev/null 2>&1 \
+      && ok "Automatische Updates eingerichtet (Zeitfenster in LunaFamily: Einstellungen → System-Update; Vorgabe nur benachrichtigen; Protokoll: journalctl -u lunafamily-update)" \
+      || warn "Update-Timer konnte nicht aktiviert werden."
+    return 0
+  fi
+  # Älterer Updater ohne Zeitfenster: täglicher Timer wie bisher
   cat > /etc/systemd/system/lunafamily-update.service <<UNIT
 [Unit]
 Description=LunaFamily: signaturgeprüfte Aktualisierung (update-onprem.sh)
@@ -1213,6 +1367,68 @@ ${YELLOW}───────────────────────�
 EOF
 fi
 
+# ─── Sicherheits-Check ───────────────────────────────────────────────────────
+# Prüft nach dem Start, was der Installer nicht erzwingen kann, und warnt —
+# bricht nie ab. Rechte von Geheimnissen werden still korrigiert.
+sicherheits_check() {
+  local f modus ziel quelle typen roh bind port offen=""
+  step "Sicherheits-Check"
+
+  # 1. Geheimnisse und Lizenzdaten: nie für alle lesbar (Gruppe 640 ist für
+  #    db_app_password/redis_password gewollt, siehe oben)
+  for f in .env backend.env secrets/* data/*.json data/license.lic; do
+    [ -f "$f" ] || continue
+    modus="$(stat -c '%a' "$f" 2>/dev/null)" || continue
+    if [ "${modus: -1}" != "0" ]; then
+      chmod o-rwx "$f" && warn "$f war für alle lesbar ($modus) — korrigiert."
+    fi
+  done
+  ok "Geheimnisse und Lizenzdaten nur für den Dienst lesbar"
+
+  # 2. Sicherungen nur verschlüsselt: offene Dumps im Sicherungsordner melden
+  offen="$(find backups update-sicherungen -type f \( -name '*.sql' -o -name '*.dump' -o -name '*.tar' -o -name '*.gz' \) 2>/dev/null | head -3)"
+  if [ -n "$offen" ]; then
+    warn "Unverschlüsselte Sicherungsdateien gefunden (z. B. $(printf '%s' "$offen" | head -1)). Bitte verschlüsselt ablegen oder löschen."
+  else
+    ok "Sicherungen liegen nur verschlüsselt vor"
+  fi
+
+  # 3. Von außen erreichbar nur 80/443 (Scanner-Eingang 4034 nur im Heimnetz)
+  offen=""
+  while read -r roh; do
+    for bind in $(printf '%s' "$roh" | grep -oE '([0-9.]+|\[[0-9a-f:]*\]):[0-9]+->' | sed 's/->$//'); do
+      port="${bind##*:}"; ziel="${bind%:*}"
+      case "$ziel" in 127.*|"[::1]") continue ;; esac
+      case "$port" in 80|443) continue ;; esac
+      if [ "$port" = "4034" ] && printf '%s' "$ziel" | grep -Eq '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)'; then continue; fi
+      offen="$offen $ziel:$port"
+    done
+  done < <(docker ps --filter 'name=^lunafamily-' --format '{{.Ports}}' 2>/dev/null)
+  if [ -n "$offen" ]; then
+    warn "Zusätzlich nach außen geöffnet:$offen — vorgesehen sind nur 80 und 443."
+  else
+    ok "Nach außen nur 80/443 geöffnet"
+  fi
+
+  # 4. Festplattenverschlüsselung: nur Hinweis (Daten liegen in $INSTALL_DIR
+  #    und in den Docker-Volumes)
+  if command -v findmnt >/dev/null 2>&1 && command -v lsblk >/dev/null 2>&1; then
+    typen=""
+    for ziel in "$INSTALL_DIR" "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)"; do
+      [ -n "$ziel" ] && [ -e "$ziel" ] || continue
+      quelle="$(findmnt -no SOURCE -T "$ziel" 2>/dev/null | sed 's/\[.*//')"
+      [ -b "$quelle" ] || { typen="${typen}unbekannt "; continue; }
+      lsblk -s -no TYPE "$quelle" 2>/dev/null | grep -q crypt && typen="${typen}crypt " || typen="${typen}offen "
+    done
+    case "$typen" in
+      *offen*) warn "Die Festplatte mit den Familiendaten ist nicht verschlüsselt. Wir empfehlen eine Festplattenverschlüsselung (z. B. LUKS), damit bei Diebstahl des Geräts niemand die Daten lesen kann." ;;
+      *crypt*) ok "Familiendaten liegen auf einer verschlüsselten Festplatte" ;;
+      *) warn "Ob die Festplatte verschlüsselt ist, ließ sich nicht feststellen. Wir empfehlen eine Festplattenverschlüsselung (z. B. LUKS)." ;;
+    esac
+  fi
+}
+sicherheits_check
+
 if [ "$TLS_MODE" = "none" ]; then
   cat <<EOF
 
@@ -1250,7 +1466,8 @@ ${GREEN}  ✅ LunaFamily On-Premise läuft!${NC}
 ${GREEN}════════════════════════════════════════════════════════════════${NC}
 
   Öffne im Browser:   ${BLUE}${ACCESS_URL}${NC}
-  Dort legst du im Setup-Wizard den Admin-Account an.
+  Dort führt dich der Einrichtungs-Assistent durch Registrierung (oder Code,
+  Wiederherstellung, Umzug) und das Inhaber-Konto.
 ${EINRICHTUNGSCODE:+
   ${YELLOW}Einrichtungscode:   ${EINRICHTUNGSCODE}${NC}
   Der Assistent fragt als Erstes danach. Er steht nur hier — bitte notieren.
@@ -1258,7 +1475,7 @@ ${EINRICHTUNGSCODE:+
     docker exec lunafamily-backend /nodejs/bin/node dist/backend/src/cli/einrichtungscode.js
 }
   Verzeichnis:        $INSTALL_DIR
-  Update:             cd $INSTALL_DIR && docker compose -f $COMPOSE_FILE pull && docker compose -f $COMPOSE_FILE up -d
+  Update:             sudo $INSTALL_DIR/update-onprem.sh   (prüft die Signatur; oder in LunaFamily: Einstellungen → System-Update)
   Logs:               docker compose -f $COMPOSE_FILE logs -f
   Stoppen:            docker compose -f $COMPOSE_FILE down
 
