@@ -263,7 +263,7 @@ services:
   # - Fassung wie lunafamily-clamav in docker-compose.yml (gleicher Digest).
   lunafamily-clamav:
     logging: *logging
-    image: clamav/clamav:1.5.2@sha256:75a25a1e95126be458d5fd5dc75b12ffd4e3553ba4d4f01864b53f3153295a96
+    image: clamav/clamav:1.5.5@sha256:46eb6eaa5c37f92e472b9347090a5bb09f6d2ed57a0fce36af0843ddea98eddd
     container_name: lunafamily-clamav
     restart: unless-stopped
     environment:
@@ -574,7 +574,7 @@ services:
   # Frontend. Domain + ACME-E-Mail kommen aus .env (LF_DOMAIN / LF_ACME_EMAIL).
   lunafamily-caddy:
     logging: *logging
-    image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     container_name: lunafamily-caddy
     restart: unless-stopped
     profiles:
